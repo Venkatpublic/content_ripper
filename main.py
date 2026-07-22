@@ -1,1 +1,1 @@
-print("123go")
+print("123go00")
