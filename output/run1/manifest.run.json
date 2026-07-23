@@ -1,0 +1,20 @@
+{
+  "runId": "2026-07-23T09-47-09",
+  "startedAt": "2026-07-23T09:47:09.777Z",
+  "prodBase": "https://rbi.org.in",
+  "stagingBase": "https://stg-rbi.webc.in",
+  "tool": {
+    "version": "0.1.0",
+    "schemaVersion": 1,
+    "normalizeVersion": 1
+  },
+  "lanes": {
+    "staging": {
+      "pages": 10,
+      "blocks": 633,
+      "ms": 321428
+    }
+  },
+  "warnings": [],
+  "finishedAt": "2026-07-23T09:52:31.205Z"
+}
