@@ -29,6 +29,31 @@ export function browserWalk(opts: WalkOpts): RawNode[] {
   const out: RawNode[] = [];
   const norm = (s: string | null | undefined) => (s || '').replace(/\s+/g, ' ').trim();
 
+  // `el.textContent` concatenates sibling text nodes with NO separator, so a heading sitting
+  // next to its body with no shared wrapper fuses into one token ("Manager of Foreign
+  // ExchangeManages...", "...Executive DirectorsDownload Organisation Chart PDF"). That glued
+  // token can never match the correctly-spaced needle from prod, silently defeating the
+  // verbatim-presence safety net downstream for ~22% of staging blocks. Fix: walk the node
+  // tree and insert a space at every ELEMENT boundary, then let norm() collapse the doubles.
+  // Numeric nodeType literals (3 = text, 1 = element) keep this self-contained for
+  // page.evaluate (no Node.* constants guaranteed in every context).
+  const textOf = (el: Element | null | undefined): string => {
+    if (!el) return '';
+    let s = '';
+    const collect = (node: Node) => {
+      for (const child of Array.from(node.childNodes)) {
+        if (child.nodeType === 3) s += (child as Text).nodeValue || '';
+        else if (child.nodeType === 1) {
+          s += ' ';
+          collect(child);
+          s += ' ';
+        }
+      }
+    };
+    collect(el);
+    return s;
+  };
+
   const visible = (el: Element): boolean => {
     const anyEl = el as any;
     if (typeof anyEl.checkVisibility === 'function') {
@@ -45,7 +70,7 @@ export function browserWalk(opts: WalkOpts): RawNode[] {
 
   const isPseudoHeading = (el: Element): boolean => {
     const cls = (el.getAttribute('class') || '').toLowerCase();
-    const t = norm(el.textContent);
+    const t = norm(textOf(el));
     if (!t || t.length > 140) return false;
     const tag = el.tagName;
     if ((tag === 'B' || tag === 'STRONG') && el.children.length === 0) return true;
@@ -65,7 +90,7 @@ export function browserWalk(opts: WalkOpts): RawNode[] {
         if (cell.tagName !== 'TD' && cell.tagName !== 'TH') return;
         while (occupied[r]![c]) c++;
         const isHeader = cell.tagName === 'TH';
-        const text = norm(cell.textContent);
+        const text = norm(textOf(cell));
         const colspan = Math.max(1, parseInt(cell.getAttribute('colspan') || '1', 10) || 1);
         const rowspan = Math.max(1, parseInt(cell.getAttribute('rowspan') || '1', 10) || 1);
         for (let dr = 0; dr < rowspan; dr++)
@@ -82,10 +107,26 @@ export function browserWalk(opts: WalkOpts): RawNode[] {
     const width = grid.reduce((m, row) => Math.max(m, row.length), 0);
     for (const row of grid) for (let i = 0; i < width; i++) if (!row[i]) row[i] = { text: '', isHeader: false };
     const cap = table.querySelector('caption');
-    return { t: 'table', grid, caption: cap ? norm(cap.textContent) : undefined };
+    return { t: 'table', grid, caption: cap ? norm(textOf(cap)) : undefined };
   };
 
   const hasBlockChildren = (el: Element) => Array.from(el.children).some((c) => BLOCK.has(c.tagName) || HEADING.has(c.tagName));
+
+  // Extract a <ul>/<ol>'s own <li> items, recursing into NESTED lists through this SAME
+  // function — not through the generic walk(). A nested list's <li> children match none
+  // of walk()'s special cases, so routing them through walk() silently falls them into
+  // the generic paragraph fallback, misclassifying every item of a nested list as prose
+  // (mirrors the identical fix in src/extract/ir.ts for the prod/cheerio lane).
+  const walkList = (listEl: Element) => {
+    Array.from(listEl.children).forEach((li) => {
+      if (li.tagName !== 'LI') return;
+      const clone = li.cloneNode(true) as Element;
+      clone.querySelectorAll('ul,ol').forEach((n) => n.remove());
+      const t = norm(textOf(clone));
+      if (t) out.push({ t: 'listitem', text: t });
+      li.querySelectorAll(':scope > ul, :scope > ol').forEach((n) => walkList(n as Element));
+    });
+  };
 
   const walk = (node: Element) => {
     for (const child of Array.from(node.children)) {
@@ -99,27 +140,20 @@ export function browserWalk(opts: WalkOpts): RawNode[] {
         continue;
       }
       if (HEADING.has(tag)) {
-        const t = norm(child.textContent);
+        const t = norm(textOf(child));
         if (t) out.push({ t: 'heading', level: parseInt(tag[1]!, 10), text: t });
         continue;
       }
       if (isPseudoHeading(child)) {
-        out.push({ t: 'heading', level: 3, text: norm(child.textContent) });
+        out.push({ t: 'heading', level: 3, text: norm(textOf(child)) });
         continue;
       }
       if (tag === 'UL' || tag === 'OL') {
-        Array.from(child.children).forEach((li) => {
-          if (li.tagName !== 'LI') return;
-          const clone = li.cloneNode(true) as Element;
-          clone.querySelectorAll('ul,ol').forEach((n) => n.remove());
-          const t = norm(clone.textContent);
-          if (t) out.push({ t: 'listitem', text: t });
-          li.querySelectorAll(':scope > ul, :scope > ol').forEach((n) => walk(n as Element));
-        });
+        walkList(child);
         continue;
       }
       if (tag === 'P') {
-        const t = norm(child.textContent);
+        const t = norm(textOf(child));
         if (t) out.push({ t: 'para', text: t });
         continue;
       }
@@ -127,7 +161,7 @@ export function browserWalk(opts: WalkOpts): RawNode[] {
         walk(child);
         continue;
       }
-      const t = norm(child.textContent);
+      const t = norm(textOf(child));
       if (t) out.push({ t: 'para', text: t });
     }
   };

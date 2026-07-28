@@ -80,6 +80,7 @@ export interface TableExtract {
   caption?: string;
   headers: string[]; // best-effort column headers
   rows: Array<{ rowHeader?: string; columns: Record<string, string>; cells: string[] }>;
+  notes: string[]; // spanning footnote/sub-title rows — not data, not the caption
   wholeText: string; // canonical serialization of the whole table
 }
 
@@ -103,7 +104,7 @@ export function extractTable($: CheerioAPI, table: Element, tableId: string): Ta
 /** Grid -> structured table. Shared by the prod (cheerio) and staging (browser) lanes. */
 export function extractFromGrid(grid: Grid, captionIn?: string): TableExtract {
   let caption = captionIn;
-  if (grid.length === 0) return { headers: [], rows: [], wholeText: '', caption };
+  if (grid.length === 0) return { headers: [], rows: [], notes: [], wholeText: '', caption };
   const meta = grid.map(rowMeta);
 
   // caption = explicit <caption>, else the leading spanning title row(s)
@@ -155,7 +156,7 @@ export function extractFromGrid(grid: Grid, captionIn?: string): TableExtract {
   const headerLine = headers.filter(Boolean).join(' | ');
   const rowLines = rows.map((row) => row.cells.filter((c) => c !== '').join(' | '));
   const wholeText = [caption, headerLine, ...rowLines, ...notes].filter(Boolean).join('\n');
-  return { caption, headers, rows, wholeText };
+  return { caption, headers, rows, notes, wholeText };
 }
 
 /** Convenience used by the walker. */

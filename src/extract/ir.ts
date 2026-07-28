@@ -47,6 +47,27 @@ function liOwnText($: CheerioAPI, li: Element): string {
   return $(li).clone().children('ul,ol').remove().end().text().replace(/\s+/g, ' ').trim();
 }
 
+/**
+ * Extract a <ul>/<ol>'s own <li> items, recursing into NESTED lists through this SAME
+ * function — not through the generic walk(). A nested list's <li> children match none of
+ * walk()'s special cases (not a table/heading/<p>, no block children of their own), so
+ * routing them through walk() silently falls them into the generic paragraph fallback,
+ * misclassifying every item of a nested list as prose. That then makes them eligible for
+ * mergeShortRuns() (src/extract/walker.ts) to glue UNRELATED bullets together — found live:
+ * two independent list items ("Banking Secrecy Act" and a linked Act name) merged into one
+ * paragraph, which then fails to match either item on the redesigned site individually.
+ */
+function walkList($: CheerioAPI, listEl: AnyNode, out: IRNode[]): void {
+  $(listEl)
+    .children('li')
+    .toArray()
+    .forEach((li) => {
+      const t = liOwnText($, li as Element);
+      if (t) out.push({ t: 'listitem', text: t });
+      $(li).children('ul,ol').toArray().forEach((n) => walkList($, n, out));
+    });
+}
+
 function walk($: CheerioAPI, node: AnyNode, out: IRNode[]): void {
   $(node)
     .contents()
@@ -77,15 +98,7 @@ function walk($: CheerioAPI, node: AnyNode, out: IRNode[]): void {
         return;
       }
       if (tag === 'ul' || tag === 'ol') {
-        $(el)
-          .children('li')
-          .toArray()
-          .forEach((li) => {
-            const t = liOwnText($, li as Element);
-            if (t) out.push({ t: 'listitem', text: t });
-            // descend for nested lists
-            $(li).children('ul,ol').toArray().forEach((n) => walk($, n, out));
-          });
+        walkList($, el, out);
         return;
       }
       if (tag === 'p') {

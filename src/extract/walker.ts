@@ -117,7 +117,19 @@ export function buildBlocks(rawIr: IRNode[], ctx: BuildCtx): ContentBlock[] {
       case 'table': {
         const ex = node.extract;
         const tableId = `${ctx.pageId}#tbl${tableSeq++}`;
-        if (ex.wholeText) push('table', ex.wholeText, undefined, 'inline-table');
+        // When rows were extracted individually, they ALSO get pushed as their own
+        // 'table-row' blocks below — so a table-level block carrying the full wholeText
+        // (caption + header + every row line + notes, all over again) duplicates that row
+        // content verbatim. Both representations independently entered the matcher, so a
+        // genuinely-missing table was reported as one finding per row PLUS one more for
+        // the table-level blob restating the same rows — confirmed live (mc_republic.aspx:
+        // 32 of its 96 findings were table-row content already counted once as part of a
+        // sibling table-level finding). Once rows exist, the table-level block carries
+        // ONLY what the rows don't: the caption and any footnote/sub-title ("notes") rows.
+        // Falls back to the full wholeText when there are no rows at all (a table the row
+        // extractor couldn't parse) — that's still the only representation of it.
+        const tableLevelText = ex.rows.length ? [ex.caption, ...ex.notes].filter(Boolean).join('\n') : ex.wholeText;
+        if (tableLevelText) push('table', tableLevelText, undefined, 'inline-table');
         const useHeaders = isMeaningfulHeaders(ex.headers);
         for (const row of ex.rows) {
           const rowText = useHeaders
