@@ -121,6 +121,35 @@ export async function reconcile(
     for (const b of blocks) if (deadPages.has(b.pageId)) deadPageIds.add(b.id);
   }
 
+  // ---- site-wide chrome: the SAME prod text repeated across many distinct pages ----
+  // Every prod page carries its own copy of the sidebar mega-menu, footer links, and utility
+  // strip ("Skip to main content", the browser-support notice, "Website last updated date:
+  // ...", social-media links) — sitewide navigation, not page content. Confirmed live: with
+  // headings excluded (already demoted separately), the exact-text-by-page-count histogram
+  // has a wide, clean gap on this corpus — 4 texts top out at 3-4 pages (legitimate small
+  // repeats, e.g. a department name mentioned on a couple of related pages), then NOTHING
+  // until every one of the next 116 texts appears on 13-15 pages, and every single one of
+  // those 116 is chrome (menu items, "Home", social links, the copyright line, accessibility
+  // footer) — zero real content in that bucket. Diffing this chrome against staging's
+  // differently-worded nav was flagging it as "missing content" on every page that carries
+  // it (confirmed: ~16 near-identical findings per page across 11 of 15 newly-discovered
+  // pages). The threshold (8) sits with margin on both sides of that gap rather than at the
+  // observed minimum (13), so it stays safe if page counts shift slightly on a re-crawl.
+  // Prod-only: staging text repeated across pages is a different, already-handled situation
+  // (a fact prod repeats that staging also repeats — see `reuseThreshold` below), not chrome
+  // inflating one side's finding count.
+  const CROSS_PAGE_CHROME_MIN_PAGES = 8;
+  const crossPageChromeIds = new Set<string>();
+  {
+    const pagesByText = new Map<string, Set<string>>();
+    for (const b of prod) {
+      if (b.blockType === 'heading' || b.blockType === 'table' || b.blockType === 'table-row') continue;
+      (pagesByText.get(b.text) ?? pagesByText.set(b.text, new Set()).get(b.text)!).add(b.pageId);
+    }
+    const chromeTexts = new Set([...pagesByText.entries()].filter(([, pages]) => pages.size >= CROSS_PAGE_CHROME_MIN_PAGES).map(([t]) => t));
+    for (const b of prod) if (chromeTexts.has(b.text) && b.blockType !== 'heading' && b.blockType !== 'table' && b.blockType !== 'table-row') crossPageChromeIds.add(b.id);
+  }
+
   // ---- table structure is never content: row/column/value only ----
   // Sibling rows are identified by pure order-adjacency, not a shared tableId: buildBlocks
   // (src/extract/walker.ts) pushes a table's wholeText block immediately followed by all
@@ -143,11 +172,23 @@ export async function reconcile(
   const prodSiblingRowsOf = buildSiblingRowIndex(prod);
   const stagingSiblingRowsOf = buildSiblingRowIndex(staging);
 
-  // A column is ORDINAL (a serial number, not content) if its values, across every row of
-  // the table, equal the row's own 1-based position — checked by VALUE PATTERN, not column
+  // A column is ORDINAL (a serial number, not content) if its values form a run of
+  // consecutive integers across the table's rows — checked by VALUE PATTERN, not column
   // name, since real data shows both "1.", "2.", "3." (under "Sr. No.") and bare "1", "2",
   // "3" (under "Sl.No.") for the same concept. A name denylist would miss variants and
   // reintroduce exactly the per-table special-casing this rule exists to eliminate.
+  //
+  // Deliberately NOT anchored to "starts at 1, at row index 0": a single legal-source table
+  // is routinely rendered as several HTML <table> elements (one per department, its own
+  // caption), each its own sibling-row group here, but the serial column keeps counting
+  // from the PREVIOUS table — confirmed live on citichart.aspx: table 0 numbers 1-9, table 1
+  // continues 10-20, table 2 continues 21-28, etc., while staging renders the identical data
+  // as ONE combined table numbered 1-213 straight through. Requiring row i's value to equal
+  // i+1 only recognizes table 0's serial column as ordinal; tables 1+ keep theirs as a real
+  // fingerprint value, so it can never equal staging's (correctly ordinal-excluded) row and
+  // 202 of 213 genuinely-identical rows across 10 sub-tables were reported "missing".
+  // Consecutive-run-from-any-start subsumes the old start-at-1 case (a strict subset of it)
+  // while also catching this one, so nothing that passed before stops passing.
   const ordinalKeysOf = (rows: ContentBlock[]): Set<string> => {
     const keys = new Set<string>();
     if (!rows.length) return keys;
@@ -157,10 +198,22 @@ export async function reconcile(
       if (sv?.kind === 'table-row') for (const k of Object.keys(sv.columns)) allKeys.add(k);
     }
     for (const k of allKeys) {
-      const isOrdinal = rows.every((r, i) => {
+      let prev: number | null = null;
+      const isOrdinal = rows.every((r) => {
         const sv = r.rawStructuredValue;
         if (sv?.kind !== 'table-row') return false;
-        return (sv.columns[k] ?? '').replace(/[.\s]/g, '') === String(i + 1);
+        const raw = (sv.columns[k] ?? '').replace(/[.\s]/g, '');
+        if (!/^\d+$/.test(raw)) return false;
+        const n = Number(raw);
+        // A single row can't prove a "run" — require it to at least look like a starting
+        // point (1) rather than accepting any arbitrary lone number as ordinal.
+        if (prev === null) {
+          prev = n;
+          return rows.length > 1 || n === 1;
+        }
+        const ok = n === prev + 1;
+        prev = n;
+        return ok;
       });
       if (isOrdinal) keys.add(k);
     }
@@ -187,6 +240,53 @@ export async function reconcile(
     const sv = r.rawStructuredValue;
     if (sv?.kind !== 'table-row') return undefined;
     return canonicalRowValues(sv.columns, rowOrdinalKeys.get(r.id) ?? new Set());
+  };
+
+  /**
+   * Row-fingerprint equality, tolerant of exactly one stray bare-digit token on either side —
+   * the signature of a serial-number column `ordinalKeysOf` couldn't prove ordinal on its own.
+   * Confirmed live on citichart.aspx: some department sections render as a lone 1-row
+   * sub-table (e.g. a table containing only row "146"), and a single row can never prove "this
+   * is a consecutive run" (see the single-row guard above) — so that row's own serial number
+   * survives into its fingerprint as a real value, while the SAME row on staging (one
+   * continuous 213-row table) correctly excludes its "Sl.No" as ordinal. The two fingerprints
+   * then differ by exactly that one digit token even though the service/timeline/mode data is
+   * byte-identical. Bounded tightly — same SIZE plus one, and the sole extra token must be
+   * pure digits — because a real content difference practically never manifests as "add one
+   * bare number, nothing else changes."
+   */
+  const rowFingerprintsMatch = (a: Set<string>, b: Set<string>): boolean => {
+    if (setsEqual(a, b)) return true;
+    const [big, small] = a.size > b.size ? [a, b] : [b, a];
+    if (big.size !== small.size + 1) return false;
+    const extra = [...big].filter((x) => !small.has(x));
+    return extra.length === 1 && /^\d+$/.test(extra[0]!);
+  };
+
+  /**
+   * Full-corpus row-fingerprint sweep for table-row blocks, independent of any embedding
+   * score. The candidate-pairing step above proposes pairs by cosine similarity over a row's
+   * own TEXT, but a row whose true staging counterpart interleaves field labels into that text
+   * ("Sl.No: 146.; Service: ...; Timeline (days) i: ...; Submission Mode: ..." vs prod's "146 |
+   * ... | 180 | PRAVAAH") can score below `tauLow` and never become a candidate pair at all —
+   * so it never reaches `rowFingerprintsMatch` above, which only reclassifies pairs the scorer
+   * already proposed. This runs the same values-only comparison against EVERY staging
+   * table-row on the whole site instead of just the one (or zero) candidates scoring proposed.
+   * Confirmed live: 4 of citichart.aspx's remaining false "dropped" rows were exactly this —
+   * genuinely present, byte-identical row values on staging's citizens-charter page, just never
+   * proposed as a candidate pair because the label text diluted the embedding.
+   */
+  const stagingRowFingerprints: { block: ContentBlock; fp: Set<string> }[] = [];
+  for (const s of staging) {
+    if (s.blockType !== 'table-row') continue;
+    const fp = rowFingerprint(s);
+    if (fp && fp.size) stagingRowFingerprints.push({ block: s, fp });
+  }
+  const findRowElsewhereInStaging = (p: ContentBlock): ContentBlock | undefined => {
+    if (p.blockType !== 'table-row') return undefined;
+    const pFp = rowFingerprint(p);
+    if (!pFp || !pFp.size) return undefined;
+    return stagingRowFingerprints.find(({ fp }) => rowFingerprintsMatch(pFp, fp))?.block;
   };
 
   // ---- table-of-contents / in-page navigation tables are chrome, never content ----
@@ -538,7 +638,7 @@ export async function reconcile(
     if (pr.p.blockType === 'table-row' && pr.s.blockType === 'table-row') {
       const pFp = rowFingerprint(pr.p);
       const sFp = rowFingerprint(pr.s);
-      if (pFp && sFp && pFp.size && setsEqual(pFp, sFp)) {
+      if (pFp && sFp && pFp.size && rowFingerprintsMatch(pFp, sFp)) {
         findings.push({
           relation: 'same',
           severity: 'info',
@@ -597,6 +697,20 @@ export async function reconcile(
   // unassigned prod -> dropped (with coverage to catch split-covered vs truly absent)
   for (const p of prod) {
     if (usedProd.has(p.id)) continue;
+    const rowElsewhere = findRowElsewhereInStaging(p);
+    if (rowElsewhere) {
+      // Mark consumed like any other match, so this staging row doesn't ALSO surface as
+      // spurious `added` noise in the unassigned-staging loop below.
+      stagingMatched.add(rowElsewhere.id);
+      findings.push({
+        relation: 'moved',
+        severity: 'info',
+        prod: brief(p),
+        staging: brief(rowElsewhere),
+        note: 'equivalent (row values match a staging table row elsewhere — only column naming/order/serial-numbering/labeling differs)',
+      });
+      continue;
+    }
     const cov = coverage(p.text, p.sectionHeadingPath, p.sourceUrl, p.blockType);
     const bestPair = pairs.filter((x) => x.p.id === p.id).sort((a, b) => b.score - a.score)[0];
     if (cov.uncovered.length === 0 && sentences(p.text).length > 0) {
@@ -752,6 +866,9 @@ export async function reconcile(
     // page that never had real content must never surface a finding, regardless of
     // relation, severity, or any other evidence.
     if ((f.prod && deadPageIds.has(f.prod.id)) || (f.staging && deadPageIds.has(f.staging.id))) return true;
+    // Site-wide chrome repeated verbatim across many prod pages — same unconditional
+    // treatment: sidebar/footer/utility text is never content, on any page carrying it.
+    if (f.prod && crossPageChromeIds.has(f.prod.id)) return true;
     // Table-of-contents / navigation chrome — checked first and unconditionally: a
     // confirmed TOC table or row must never surface, regardless of relation or evidence.
     if ((f.prod && tocNoiseIds.has(f.prod.id)) || (f.staging && tocNoiseIds.has(f.staging.id))) return true;

@@ -21,6 +21,7 @@
  * section is still a real, fully-populated <details> element underneath.
  */
 import type { Finding, ReconcileResult, Severity } from '../match/pipeline.js';
+import type { CoverageHealth, HealthPage } from './coverage.js';
 
 const escSafe = (s: string) =>
   (s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
@@ -138,9 +139,54 @@ function groupsHtml(groups: PageGroup[]): string {
     .join('\n');
 }
 
+/**
+ * "Coverage & health" — pages the crawl could NOT read, so their silence isn't mistaken for
+ * "no changes here." Rendered ahead of the findings because it qualifies everything below it.
+ */
+function healthHtml(h: CoverageHealth | undefined): string {
+  if (!h || (!h.total && !h.lanes.some((l) => l.archivedByRule.length))) return '';
+  const list = (title: string, hint: string, pages: HealthPage[]) =>
+    pages.length
+      ? `<div class="hgroup"><div class="htitle">${escSafe(title)} <span class="hcount">${pages.length}</span></div>
+         <div class="hhint">${escSafe(hint)}</div>
+         ${pages.slice(0, 50).map((p) => `<div class="hrow"><a href="${escSafe(p.url)}" target="_blank" rel="noopener">${escSafe(p.url)}</a> <span class="hdetail">${escSafe(p.detail)}</span></div>`).join('')}
+         ${pages.length > 50 ? `<div class="hrow hdetail">…and ${pages.length - 50} more</div>` : ''}</div>`
+      : '';
+  const lanes = h.lanes
+    .map((l) => {
+      const twins = l.twins.length
+        ? `<div class="hgroup"><div class="htitle">Duplicate sections <span class="hcount">${l.twins.length}</span></div>
+           <div class="hhint">Two near-identical top-level paths both serving pages — content is duplicated in the corpus, and a prod block can match the wrong twin. Usually a site-authoring defect.</div>
+           ${l.twins.map((t) => `<div class="hrow"><code>/${escSafe(t.a)}</code> (${t.aPages} pages) &nbsp;vs&nbsp; <code>/${escSafe(t.b)}</code> (${t.bPages} pages)</div>`).join('')}</div>`
+        : '';
+      const archived = l.archivedByRule.length
+        ? `<div class="hgroup"><div class="htitle">Auto-archived, not compared <span class="hcount">${l.archivedByRule.reduce((n, r) => n + r.count, 0)}</span></div>
+           <div class="hhint">Pages a classification rule excluded from the comparison. Listed so a wrong rule is visible rather than silent — if a family here looks like real content, the rule needs fixing.</div>
+           ${l.archivedByRule.map((r) => `<div class="hrow"><code>${escSafe(r.rule)}${r.detail ? `=${escSafe(r.detail)}` : ''}</code> <span class="hcount">${r.count}</span> <span class="hdetail">e.g. ${escSafe(r.samples[0] ?? '')}</span></div>`).join('')}</div>`
+        : '';
+      const body =
+        list('Failed to load', 'Discovered but could not be fetched — often a dead link in the site\'s own navigation. Not a content change.', l.navFailed) +
+        list('Extracted nothing', 'Fetched successfully but produced zero content blocks. These cannot report findings, so their silence means nothing.', l.emptyExtraction) +
+        list('Suspiciously thin', 'Captured only a handful of blocks — may indicate content that did not render in time.', l.thinPages) +
+        twins +
+        archived;
+      if (!body) return '';
+      return `<div class="hlane"><h3>${escSafe(l.site)} — ${l.crawled} of ${l.discovered} discovered pages captured</h3>${body}</div>`;
+    })
+    .join('');
+  if (!lanes) return '';
+  return `<details class="health" open>
+    <summary>Coverage &amp; health (${h.total})</summary>
+    <div class="why">Pages the crawl could not read. A page listed here produces no findings for
+    reasons that have nothing to do with content parity — without this, it is indistinguishable
+    from a page that genuinely matched.</div>
+    ${lanes}
+  </details>`;
+}
+
 export function renderReport(
   result: ReconcileResult,
-  meta: { prodBase: string; stagingBase: string; generatedAt: string },
+  meta: { prodBase: string; stagingBase: string; generatedAt: string; health?: CoverageHealth },
 ): string {
   const reportable = result.findings.filter(isMissingContent);
   const content = reportable.filter((f) => f.prod!.type !== 'heading');
@@ -202,6 +248,17 @@ h1{margin:0 0 4px;font-size:18px}.sub{opacity:.6;font-size:13px}
 .links{margin-top:8px;display:flex;flex-direction:column;gap:3px}
 .src{font-size:11px;opacity:.6;word-break:break-all;color:inherit;text-decoration:none}
 .src:hover{opacity:1;text-decoration:underline}
+.health{border:1px solid #d29922;border-radius:8px;padding:10px 14px;margin:0 0 20px}
+.health>summary{cursor:pointer;font-size:14px;font-weight:600;color:#d29922}
+.health .why{font-size:12px;opacity:.7;margin:6px 0 12px}
+.hlane h3{font-size:13px;margin:14px 0 6px;text-transform:uppercase;letter-spacing:.04em;opacity:.75}
+.hgroup{margin:10px 0}
+.htitle{font-size:13px;font-weight:600}
+.hcount{display:inline-block;background:#d29922;color:#0d1117;font-weight:700;border-radius:20px;padding:0 7px;font-size:11px}
+.hhint{font-size:12px;opacity:.6;margin:2px 0 6px}
+.hrow{font-size:12px;padding:2px 0;word-break:break-all}
+.hrow a{color:inherit;opacity:.85}
+.hdetail{opacity:.55}
 .demoted{margin-top:40px;border-top:1px solid #30363d;padding-top:16px}
 .demoted summary{cursor:pointer;font-size:14px;font-weight:600}
 .demoted .why{font-size:12px;opacity:.6;margin:6px 0 12px}
@@ -217,6 +274,7 @@ ${stat(urgentPages, 'pages need urgent look', 'pages with at least one high-seve
 ${stat(headings.length, 'headings', 'shown separately below — usually presentation-only')}
 </div>
 <div class="wrap">
+${healthHtml(meta.health)}
 ${content.length ? pageIndexHtml(contentGroups) : ''}
 ${content.length ? groupsHtml(contentGroups) : '<div class="none">No prod content missing from staging.</div>'}
 

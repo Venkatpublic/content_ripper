@@ -15,7 +15,8 @@
  */
 import type { BrowserContext } from 'playwright-core';
 import type { PageInventoryItem } from '../corpus/schema.js';
-import { canonicalizeUrl, classifyUrl } from './classifyUrl.js';
+import { waitStable } from '../acquire/stagingCdp.js';
+import { canonicalizeUrl, classifyUrlWithReason } from './classifyUrl.js';
 
 function stagingPageId(canonicalUrl: string): string {
   const slug = new URL(canonicalUrl).pathname
@@ -41,10 +42,14 @@ export async function discoverStaging(
   const items: PageInventoryItem[] = [];
   const seen = new Set<string>();
 
+  // Settle on the SAME signal capture uses (waitStable polls until the rendered main text stops
+  // growing) rather than a fixed 2.5s sleep. A slow-hydrating hub previously returned whatever had
+  // rendered by the deadline, silently costing that hub's children — invisible, because the caller
+  // swallowed failures.
   const linksOn = async (url: string): Promise<Array<{ href: string; text: string }>> => {
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 40000 });
     await page.waitForLoadState('load', { timeout: 15000 }).catch(() => {});
-    await page.waitForTimeout(2500); // let the SPA render the list
+    await waitStable(page).catch(() => {});
     return page.$$eval('a[href]', (as) =>
       as
         .map((a) => ({ href: a.getAttribute('href') || '', text: (a.textContent || '').replace(/\s+/g, ' ').trim() }))
@@ -56,13 +61,16 @@ export async function discoverStaging(
     const url = canonicalizeUrl('staging', l.href, base);
     if (seen.has(url)) return null;
     seen.add(url);
+    const c = classifyUrlWithReason('staging', url);
     const item: PageInventoryItem = {
       pageId: stagingPageId(url),
       site: 'staging',
       url,
       rawUrl: l.href,
       title: l.text,
-      klass: classifyUrl('staging', url),
+      klass: c.klass,
+      classifyReason: c.reason,
+      classifyDetail: c.detail,
       discoveredVia,
       sectionPath: [],
       status: 'skipped',
@@ -85,7 +93,17 @@ export async function discoverStaging(
       const nextFrontier: PageInventoryItem[] = [];
       for (const hub of frontier) {
         if (hub.klass !== 'content') continue; // don't crawl into archive/excluded sections
-        const links = await linksOn(hub.url).catch(() => []);
+        // A content page yielding NO links is either a genuine leaf or a page that failed to
+        // render — indistinguishable here, but silence is the worse default: an unrendered hub
+        // deletes its whole subtree from discovery with nothing recorded anywhere. Record it on
+        // the item so it surfaces in inventory.json and the coverage panel.
+        let failed = false;
+        const links = await linksOn(hub.url).catch((e) => {
+          failed = true;
+          hub.warnings.push(`discovery-failed:${(e as Error).message.slice(0, 120)}`);
+          return [] as Array<{ href: string; text: string }>;
+        });
+        if (!failed && links.length === 0) hub.warnings.push('discovery-zero-links');
         for (const l of links) {
           const it = addItem(l, 'hub-link');
           if (it) nextFrontier.push(it);

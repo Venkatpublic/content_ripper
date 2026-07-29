@@ -1,6 +1,6 @@
 {
-  "runId": "2026-07-28T04-02-05",
-  "startedAt": "2026-07-28T04:02:05.492Z",
+  "runId": "2026-07-28T06-54-19",
+  "startedAt": "2026-07-28T06:54:19.129Z",
   "prodBase": "https://rbi.org.in",
   "stagingBase": "https://stg-rbi.webc.in",
   "tool": {
@@ -10,11 +10,11 @@
   },
   "lanes": {
     "staging": {
-      "pages": 0,
-      "blocks": 0,
-      "ms": 11340
+      "pages": 185,
+      "blocks": 4666,
+      "ms": 4370182
     }
   },
   "warnings": [],
-  "finishedAt": "2026-07-28T04:02:16.832Z"
+  "finishedAt": "2026-07-28T08:07:09.311Z"
 }

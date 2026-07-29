@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import pLimit from 'p-limit';
 import { discoverProd, pageIdFromUrl } from './discover/prodDiscovery.js';
 import { canonicalizeUrl, classifyUrl } from './discover/classifyUrl.js';
+import { diffInventories } from './discover/inventoryDiff.js';
 import { fetchProdPage } from './acquire/prodHttp.js';
 import { prodHtmlToIR } from './extract/ir.js';
 import { buildBlocks } from './extract/walker.js';
@@ -114,7 +115,7 @@ async function crawlProd(runDir: string, limit: number, concurrency: number, onl
   return inv;
 }
 
-async function crawlStaging(runDir: string, limit: number, onlyTag?: string, explicitUrls?: string[], includeArchive = false): Promise<PageInventoryItem[]> {
+async function crawlStaging(runDir: string, limit: number, onlyTag?: string, explicitUrls?: string[], includeArchive = false, maxHops = 1): Promise<PageInventoryItem[]> {
   const base = process.env.STAGING_BASE || 'https://stg-rbi.webc.in';
   const endpoint = process.env.CDP_ENDPOINT || 'http://127.0.0.1:9222';
   const { connectCdp, stagingReachable } = await import('./acquire/cdpSession.js');
@@ -152,7 +153,7 @@ async function crawlStaging(runDir: string, limit: number, onlyTag?: string, exp
     const skipped = inv.length - targets.length;
     process.stderr.write(`[staging] using ${targets.length} explicit url(s)${skipped ? ` (${skipped} archive/excluded skipped — pass --include-archive to crawl them anyway)` : ''}\n`);
   } else {
-    inv = await discoverStaging(session.context, base);
+    inv = await discoverStaging(session.context, base, { maxHops });
     const content = inv.filter((i) => i.klass === 'content');
     process.stderr.write(`[staging] /toc: ${inv.length} urls, ${content.length} content pages\n`);
     targets = content;
@@ -172,6 +173,12 @@ async function crawlStaging(runDir: string, limit: number, onlyTag?: string, exp
     item.warnings.push(...res.warnings);
     item.capturedAt = new Date().toISOString();
     done++;
+    // Checkpoint the inventory after EVERY page, not just at the end. `appendBlocks` above already
+    // streams per-page, so without this a crash at page 150 of 300 leaves a blocks.ndjson holding
+    // 150 pages of real content and no inventory.json at all — which is exactly what happened once
+    // in this project. A full rewrite of a few-hundred-item array is well under a millisecond, so
+    // there's no reason to batch it against a ~19s-per-page capture.
+    writeInventory(runDir, 'staging', inv);
     const errNote = res.status !== 'ok' && res.warnings.length ? `  (${res.warnings[0]!.slice(0, 120)})` : '';
     process.stderr.write(`[staging]   ${done}/${targets.length}  ${item.status}  ${res.blocks.length} blocks  ${item.url}${errNote}\n`);
   }
@@ -180,6 +187,24 @@ async function crawlStaging(runDir: string, limit: number, onlyTag?: string, exp
   const total = inv.reduce((s, i) => s + i.blockCount, 0);
   process.stderr.write(`[staging] done: ${done} pages, ${total} blocks -> ${blocksFile}\n`);
   return inv;
+}
+
+function reportInventoryDiff(prevRunDir: string, runDir: string, site: 'prod' | 'staging', manifest: RunManifest): void {
+  const p = join(prevRunDir, site, 'inventory.json');
+  const c = join(runDir, site, 'inventory.json');
+  if (!existsSync(p) || !existsSync(c)) return;
+  const prev = JSON.parse(readFileSync(p, 'utf8')) as PageInventoryItem[];
+  const curr = JSON.parse(readFileSync(c, 'utf8')) as PageInventoryItem[];
+  const { added, removed } = diffInventories(prev, curr);
+  const newContent = added.filter((i) => i.klass === 'content');
+  const goneContent = removed.filter((i) => i.klass === 'content');
+  process.stderr.write(
+    `[${site}] vs ${prevRunDir}: +${added.length} discovered (${newContent.length} content), -${removed.length} gone (${goneContent.length} content)\n`,
+  );
+  for (const i of newContent.slice(0, 20)) process.stderr.write(`[${site}]   NEW  ${i.url}\n`);
+  for (const i of goneContent.slice(0, 20)) process.stderr.write(`[${site}]   GONE ${i.url}\n`);
+  if (newContent.length) manifest.warnings.push(`${site}: ${newContent.length} new content page(s) since ${prevRunDir}`);
+  if (goneContent.length) manifest.warnings.push(`${site}: ${goneContent.length} content page(s) disappeared since ${prevRunDir}`);
 }
 
 async function cmdCrawl(args: string[]) {
@@ -193,12 +218,41 @@ async function cmdCrawl(args: string[]) {
       only: { type: 'string' },
       urls: { type: 'string' },
       'include-archive': { type: 'boolean', default: false },
+      'staging-max-hops': { type: 'string', default: '1' },
+      'compare-inventory': { type: 'string' },
+      force: { type: 'boolean', default: false },
     },
   });
   const runDir = values.out || join('output', nowStamp());
+
+  // Guard against silently destroying a previous run. `initBlocksFile` truncates blocks.ndjson
+  // unconditionally, so re-running with the same --out (easy to do by habit) wipes the prior
+  // corpus with no warning — which has already cost a run in this project. Only fires when the
+  // target actually holds a run; a fresh or auto-timestamped --out is unaffected.
+  const priorManifest = join(runDir, 'manifest.run.json');
+  if (existsSync(priorManifest) && !values.force) {
+    process.stderr.write(
+      `${runDir} already holds a run (manifest.run.json exists).\n` +
+        `  Pass --force to overwrite it (the previous prod/ and staging/ dirs are renamed to *.bak-<timestamp>, not deleted),\n` +
+        `  or choose a different --out path.\n`,
+    );
+    process.exit(1);
+  }
+  if (existsSync(priorManifest) && values.force) {
+    const { renameSync } = await import('node:fs');
+    const stamp = nowStamp();
+    for (const site of ['prod', 'staging'] as const) {
+      const dir = join(runDir, site);
+      if (existsSync(dir)) {
+        renameSync(dir, `${dir}.bak-${stamp}`);
+        process.stderr.write(`[crawl] preserved previous ${site} corpus -> ${site}.bak-${stamp}\n`);
+      }
+    }
+  }
   const limit = parseInt(values.limit!, 10) || 0;
   const concurrency = parseInt(values.concurrency!, 10) || 6;
   const includeArchive = Boolean(values['include-archive']);
+  const stagingMaxHops = parseInt(values['staging-max-hops']!, 10) || 1;
   const explicitUrls = values.urls
     ? readFileSync(values.urls, 'utf8').split('\n').map((s) => s.trim()).filter((s) => s && !s.startsWith('#'))
     : undefined;
@@ -223,12 +277,15 @@ async function cmdCrawl(args: string[]) {
   }
   if (values.lane === 'staging' || values.lane === 'both') {
     const t0 = Date.now();
-    const inv = await crawlStaging(runDir, limit, values.only, explicitUrls, includeArchive);
+    const inv = await crawlStaging(runDir, limit, values.only, explicitUrls, includeArchive, stagingMaxHops);
     manifest.lanes.staging = {
       pages: inv.filter((i) => i.status === 'ok').length,
       blocks: inv.reduce((s, i) => s + i.blockCount, 0),
       ms: Date.now() - t0,
     };
+  }
+  if (values['compare-inventory']) {
+    for (const site of ['prod', 'staging'] as const) reportInventoryDiff(values['compare-inventory'], runDir, site, manifest);
   }
   manifest.finishedAt = new Date().toISOString();
   writeManifest(runDir, manifest);
@@ -248,11 +305,29 @@ async function cmdMatch(args: string[]) {
   const { readBlocks } = await import('./corpus/writeArtifacts.js');
   const { EmbeddingCache, embedTexts } = await import('./embed/provider.js');
   const { reconcile, DEFAULT_CONFIG } = await import('./match/pipeline.js');
-  const { writeFileSync } = await import('node:fs');
+  const { writeFileSync, mkdirSync } = await import('node:fs');
   const { join } = await import('node:path');
+  // Create the output dir UP FRONT: it used to be created never, so `--out` at a fresh path ran the
+  // full embed+reconcile (~40s) and only then died with ENOENT writing results.json.
+  mkdirSync(values.out || runDir, { recursive: true });
 
-  const prod = readBlocks(runDir, 'prod');
-  const staging = readBlocks(runDir, 'staging');
+  // Re-apply CURRENT classification at match-time, not just at crawl-time: a URL that was
+  // `content` when this run was crawled (its blocks are already sitting in blocks.ndjson) may
+  // since have been added to an archive rule in classifyUrl.ts. Re-crawling isn't required to
+  // pick that up — matching/reporting is pure post-processing over already-fetched blocks, so
+  // re-classifying and filtering here is enough. Confirmed live: 6 prod pages
+  // (bs_viewnbfcnotification.aspx and siblings, ~670 findings) were archived by a classifyUrl
+  // fix but their blocks predate it; without this filter they'd keep reporting until the next
+  // full crawl.
+  const prodAll = readBlocks(runDir, 'prod');
+  const stagingAll = readBlocks(runDir, 'staging');
+  const prod = prodAll.filter((b) => classifyUrl('prod', b.sourceUrl) === 'content');
+  const staging = stagingAll.filter((b) => classifyUrl('staging', b.sourceUrl) === 'content');
+  if (prod.length !== prodAll.length || staging.length !== stagingAll.length) {
+    process.stderr.write(
+      `[match] re-classification excluded ${prodAll.length - prod.length} prod / ${stagingAll.length - staging.length} staging block(s) now archive-section/excluded\n`,
+    );
+  }
   if (!prod.length || !staging.length) {
     process.stderr.write(`need both corpora: prod=${prod.length} staging=${staging.length} blocks\n`);
     process.exit(1);
@@ -312,11 +387,18 @@ async function cmdReport(args: string[]) {
   const { readFileSync, writeFileSync } = await import('node:fs');
   const { join } = await import('node:path');
   const { renderReport } = await import('./report/html.js');
+  const { buildCoverageHealth } = await import('./report/coverage.js');
   const result = JSON.parse(readFileSync(join(values.run, 'results.json'), 'utf8'));
+  const loadInv = (site: 'prod' | 'staging'): PageInventoryItem[] => {
+    const p = join(values.run!, site, 'inventory.json');
+    return existsSync(p) ? (JSON.parse(readFileSync(p, 'utf8')) as PageInventoryItem[]) : [];
+  };
+  const health = buildCoverageHealth({ prod: loadInv('prod'), staging: loadInv('staging') });
   const html = renderReport(result, {
     prodBase: process.env.PROD_BASE || 'https://rbi.org.in',
     stagingBase: process.env.STAGING_BASE || 'https://stg-rbi.webc.in',
     generatedAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
+    health,
   });
   const out = join(values.run, 'report.html');
   writeFileSync(out, html);
@@ -341,7 +423,11 @@ async function main() {
       process.exit(2);
       break;
     default:
-      process.stderr.write('usage: scrubble crawl [--lane prod|staging|both] [--out DIR] [--limit N] [--only SUBSTR] [--concurrency N]\n');
+      process.stderr.write(
+        'usage: scrubble crawl [--lane prod|staging|both] [--out DIR] [--limit N] [--only SUBSTR]\n' +
+          '                      [--concurrency N] [--include-archive] [--staging-max-hops N]\n' +
+          '                      [--compare-inventory PREV_RUN_DIR] [--force]\n',
+      );
       process.exit(1);
   }
 }

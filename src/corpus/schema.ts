@@ -102,6 +102,11 @@ export interface PageInventoryItem {
   rawUrl: string; // as discovered
   title: string;
   klass: PageClass;
+  /** Which classification rule decided `klass`, and any detail (e.g. the param name that fired).
+   *  Recorded so an archive decision is auditable: archived pages are never crawled, so without
+   *  this a misclassification is invisible. Surfaced per-rule in the report's coverage panel. */
+  classifyReason?: string;
+  classifyDetail?: string;
   discoveredVia: 'sitemap' | 'toc' | 'nav' | 'hub-link' | 'seed';
   sectionPath: string[];
   groupHint?: string; // consolidation hint, e.g. "museum" / "banks-in-india"

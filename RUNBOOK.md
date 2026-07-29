@@ -31,8 +31,20 @@ npx tsx src/cli.ts crawl --lane prod --out output/run1
 
 Produces `output/run1/prod/{blocks.ndjson, inventory.json}`.
 
+Discovery is `sitemap.xml` **plus one hop** of links scraped from the homepage and
+`/Scripts/SiteMap.aspx`. The sitemap alone is incomplete: that one hop finds ~46 additional
+content pages it never lists (`mani.aspx`, `financialagents.aspx`, `rbsc.aspx`, `klems.aspx`,
+`act.aspx`, `rules.aspx`, …), taking prod from 110 to ~148 content pages.
+
+Deliberately **one** hop, not a recursive crawl — measured, expanding a second hop yields 3,131
+content URLs, 2,901 of them opaque-id detail pages (a 39:1 fan-out) for about ten more real pages.
+See "Why discovery stops at one hop" below.
+
 Useful flags:
 - `--only <substring>` / `--limit N` — scope a discovery-based crawl.
+- `--compare-inventory <prevRunDir>` — after crawling, print pages added/removed vs a previous
+  run and record the counts in `manifest.warnings`. This is how a page the dev team adds later
+  gets noticed: each run reports what changed rather than trying to be exhaustive up front.
 - `--urls <file>` — crawl an **explicit** list of URLs instead of discovering from
   `sitemap.xml` (one URL per line, `#` comments allowed). See `testdata/urls-prod.txt`
   for a real example — 10 pages topically paired 1:1 with `testdata/urls-staging.txt`
@@ -86,9 +98,23 @@ caffeinate -dimsu
 ```bash
 npx tsx src/cli.ts crawl --lane staging --out output/run1
 ```
-Serial (one page at a time through the VPN) — budget real time for a full crawl.
+Serial (one page at a time through the VPN) — budget real time for a full crawl (~19 s per page:
+205 pages took ~94 min).
 Prints a reachability check first; `FAIL` means the VPN isn't active in that Chrome.
-`--urls`, `--only`, `--limit`, `--include-archive` all work the same as prod (§1).
+`--urls`, `--only`, `--limit`, `--include-archive`, `--compare-inventory` all work the same as
+prod (§1).
+
+Discovery reads `/toc` then follows links one hop into content-class pages. That already reaches
+depth 4–5 (`/rbi-museum`'s 33 exhibit pages, the whole
+`/about-us/rbi-history/milestones/chronological/*` tree) and leaves **zero** content-class pages
+uncrawled, so the default is `--staging-max-hops 1`. Raising it is available but was measured as a
+poor trade: hop 2 expands ~117 mostly-leaf pages for an estimated 5–20 new pages at ~48 min of
+extra attended Chrome. Re-audit occasionally with `--staging-max-hops 2`; adopt permanently only
+if it returns >20 new content pages.
+
+If a content page yields no links at all, the item records `discovery-zero-links` (or
+`discovery-failed:…`) in `inventory.json` and surfaces in the report's Coverage & health panel —
+previously an unrendered hub silently deleted its whole subtree with nothing logged.
 
 ## 3. Match + report
 
@@ -129,6 +155,123 @@ re-render or query the JSON if you need the wider view.
 
 The nearest-staging block shown on a finding is an **unconfirmed candidate**, not a proven
 match. It's there to speed up your check, not to replace it.
+
+## Seeds, the record-key rule, and the dead content root
+
+Four agents designed a full recursive-crawler redesign (engine + auto-classification + operations);
+three more revalidated it empirically and **cut it ~10x**. What survived, and why:
+
+**A dead selector was zeroing out 28 prod pages.** `PROD_CHROME.contentRoots` ended in
+`'form#Form1'` — capital F, while prod's actual id is lowercase `form1`, and cheerio's id selectors
+are case-sensitive even though IIS paths aren't. That made the final fallback match *nothing, ever*,
+so any page not served under `#example-min` or `.content_area` extracted to zero blocks. Fixed to
+`form#form1, form#form2`; measured recovery of 25k–32k characters per affected page. **`.container_12`
+was tried and deliberately rejected** — it matches 5 times per page and `prodHtmlToIR` takes
+`.first()`, which is the nav strip, so as a fallback it would silently select chrome instead of
+content. Worse than the empty extraction it was meant to fix.
+
+**Three section-index seeds replace speculative multi-hop crawling.** Verified live, each
+enumerating a whole content family in one fetch: `/scripts/chronology.aspx` (all 9 `chro_*.aspx`
+history articles), `/Scripts/msm_mintstreetmemos_all.aspx` **bare, no query string** (all 20 Mint
+Street Memos — the `?months=&year=` form is a filtered subset, which is what made this URL look like
+a paginated archive), and `/scripts/functional.aspx`. Plus
+`discovery/external-crawl-prod-content-urls.json` merged as static seeds. Together: prod discovery
+goes **148 → 253 content pages**.
+
+**Why no crawl engine.** An unbounded BFS was designed and measured: expanding two seed pages one
+extra hop produced 3,131 URLs from 350 — a 39:1 fan-out. A later simulation with improved
+classification showed the frontier *does* converge (21.1 → 0.44 over 170 live fetches), so an engine
+is buildable — but the same measurement showed **today's rules also converge (0.93) under the richer
+seed set**, i.e. the collapse comes from seeds, not from traversal machinery. No evidence was found
+of a page an engine finds that seeds don't. A proposed fan-out INDEX rule was also rejected: it
+demoted the homepage itself (64 press-release links), transitively losing `financialagents.aspx`,
+and would have silently dropped 238 FAQ URLs.
+
+**The record-key param rule (both lanes).** Archives a URL when a param name **ends in `id`** or is
+a **calendar term**, plus a small legacy set (`fn`, `mode`, `urlpage`) that matches neither shape.
+Keying on the param NAME rather than its VALUE is load-bearing and was measured: `?param=6` and
+`?year=2017` are the same shape (pure digits) but opposite verdicts — `bs_nsdpdisplay.aspx?param=N`
+are **six genuinely distinct SDDS data tables** (International Reserves, Interest Rates, Exchange
+Rates, Monetary Aggregates, Reserve Money, Stock Market) that exist on no other page, while
+`msm_mintstreetmemos_all.aspx?year=2017` is a strict subset of the bare URL. A value-shape rule
+would have silently deleted the former. Validated across all 47 param-bearing URLs in the known
+content set: archives exactly 34, keeps exactly 13, zero errors either way. On staging it catches
+the 8 `?id=` tab-variants of `/about-us/sources-of-information`, which together emit 711 blocks
+holding only **79 distinct hashes** and 180 phantom `added` findings, while the canonical page stays.
+
+*The shape rules are a SUPERSET of the old `PROD_OPAQUE_ID_PARAMS` allowlist, not a replacement* —
+the regression test suite caught that `fn`/`mode`/`urlpage` match neither shape test and would
+otherwise have been silently dropped (100 prod URLs hang off `fn` alone).
+
+**Archiving is now visible, not silent.** An archive-classed page is never crawled, so a bad rule is
+otherwise undetectable — the exact reason three real families leaked past the old allowlist for
+months. `classifyUrlWithReason()` records which rule fired (and which param), it's persisted on
+`PageInventoryItem`, and the report's Coverage & health panel shows an "auto-archived, not compared"
+tally per rule. A future stale rule reads as a line in a report instead of a missing page. This
+matters more than which rule we picked, because a name-based rule *will* eventually go stale.
+
+## Why discovery stops at one hop
+
+Measured against the live site, not assumed. Scraping links off `rbi.org.in/` and
+`/Scripts/SiteMap.aspx` gives 350 content-class URLs; expanding those one hop further gives
+**3,131**, of which **2,901 are opaque-id detail pages** — a 39:1 fan-out. A single page
+(`notificationuserwithdrawncircular.aspx`) contributes +3,019 URLs on its own. Projected terminal
+size of an unbounded crawl: 10k–50k pages, versus ~10 additional *real* content pages beyond what
+hop 1 already found.
+
+That is why there is no traversal engine, queue, or page cap here: at depth 1 there is no fan-out
+to bound, so the machinery would be guarding against a problem the design has already avoided.
+
+The corollary is that **classification is the real bound**, not a cap. Prod's content rule is a
+catch-all (`/scripts/*.aspx`), which was safe while the sitemap did the filtering but lets
+enumeration listings through the moment links are scraped. Two rules keep them out:
+
+- **Opaque-id rule** — a `/scripts/*.aspx` carrying `id`/`prid`/`did`/`fn`/`mode`/`urlpage` is
+  `archive-section`. Deliberately general rather than a list of ~28 script families, which goes
+  stale as new ones ship. It must **not** catch *named* params: `aboutusdisplay.aspx?pg=Depts.htm`
+  and `occasionalpublications.aspx?head=…` select a real page by name and stay `content`. There is
+  a regression test pinning exactly this.
+- **Listing archives** — eleven param-less enumeration pages (`bs_viewmasterdirections`,
+  `fs_amendmentdirections`, `notificationuserwithdrawncircular`, …) that escape the rule above
+  because they carry no query string at all.
+
+**Soft-404s** are excluded at both layers: prod serves its ASP.NET error page with HTTP **200**
+after a redirect (13 of 102 sitemap content URLs land there), so `classifyUrl` rejects
+`Error.aspx`/`aspxerrorpath` and `fetchProdPage` returns `ok: false` when `finalUrl` matches. There
+is also a match-time backstop (`deadPageIds`) for corpora crawled before this existed.
+
+**Identity fixes that only matter once URLs come from links.** The sitemap happened to be
+uniformly cased and single-host, masking all of these: `canonicalizeUrl` now folds `www.`,
+normalizes `http:`→`https:`, lowercases query-param *names* (`?Id=` vs `?id=` were distinct keys
+but produced the same pageId — meaning two pages emitting identical `ContentBlock.id`s), and
+strips staging trailing slashes. `pageIdFromUrl` hashes the **full path**, not the trailing
+filename, so `/home.aspx` no longer collides with `/commonperson/english/scripts/home.aspx`.
+Relative hrefs resolve against the **page's** final URL, not the site root — 15.4% of prod anchors
+are relative-without-leading-slash, so `Regionaloffices.aspx` on `/Scripts/SiteMap.aspx` would
+otherwise resolve to a nonexistent `/regionaloffices.aspx`.
+
+## Coverage & health panel
+
+The parity report answers "what content is missing from staging." It cannot answer "did we
+actually look at everything" — and without that, a page the crawler failed on is
+indistinguishable from a page that genuinely matched: both simply produce no findings.
+
+`src/report/coverage.ts` derives that second answer from `inventory.json` alone (no extra
+crawling) and renders it above the findings:
+
+- **Failed to load** — `nav-failed`. Currently **33 on staging**, all genuine `http-404`s in
+  staging's own rendered navigation.
+- **Extracted nothing** — `empty-extraction`. Currently **17 on prod**: fetched fine, produced zero
+  blocks, so their silence means nothing.
+- **Suspiciously thin** — captured but ≤3 blocks; near-misses of the above.
+- **Duplicate sections** — two near-identical top-level paths both serving pages. Detected by
+  normalizing plurals/`and`/hyphens, plus a bounded edit distance for typos. Confirmed live:
+  `/banker-to-government` vs `/banker-to-governments`,
+  `/financial-inclusion-and-development` vs `/financial-inclusion-development`, and
+  `/foreign-exchange-mangement` (a misspelling shipped in staging's own `/toc`) vs
+  `/foreign-exchange-management` — all three pairs live with mirrored children. This duplicates
+  content in the corpus and lets a prod block match the wrong twin, so it threatens pinpoint
+  accuracy even though the fix belongs to the site's authors.
 
 ## Name / address / contact suppression
 
@@ -638,6 +781,48 @@ keeps a genuine partial gap from being hidden — the other confirmed example,
 `"Branches/Regional Offices"`, has `"Regional Offices"` present in staging but
 `"Branches"` nowhere at all; `"Branches"` alone is 1 token, fails the real-fragment check,
 so the split is refused and the line correctly stays reported as missing.
+
+## Validation of the depth-1 crawl (46 newly-discovered prod pages)
+
+Two agents spot-validated the ~750 findings on the biggest newly-discovered pages after the
+depth-1 discovery fix landed, plus a regression check on two pages already validated in the
+prior pass. No regression found — `aboutusdisplay.aspx?pg=Depts.htm` and `bs_nsdpdisplay.aspx`
+held their same TRUE_MISSING/FALSE_POSITIVE ratios. Two new bugs found and fixed:
+
+- **Table rows split across multiple `<table>` elements defeated ordinal-column detection** —
+  ✅ **FIXED** (match-time). `ordinalKeysOf()` (`src/match/pipeline.ts`) required a serial-number
+  column's value to equal the row's own 1-based position (`row 0 → "1"`). Confirmed live:
+  `citichart.aspx` renders one Citizen's Charter as 11 separate per-department `<table>`s (own
+  caption each), and the serial column **continues** from the previous table (table 0: 1-9,
+  table 1: 10-20, ...) rather than restarting — so only table 0's serial column was recognized as
+  ordinal and excluded from the row fingerprint; every later table kept its serial value IN the
+  fingerprint, which could then never equal staging's single combined table (numbered 1-213
+  straight through, correctly ordinal-excluded). Result: 202 of 213 genuinely-identical rows
+  reported "missing" purely from this mismatch. Fixed by detecting a column as ordinal when its
+  values form a run of **consecutive integers from any starting point**, not only "starts at 1 at
+  row 0" — a strict superset of the old check, so nothing that passed before stops passing.
+  Measured: 162 of `citichart.aspx`'s 169 findings cleared (the remaining 7 are genuine — 4 rows
+  confirmed absent from staging entirely, 2 single-row tables where a lone value can't prove a
+  sequence, 1 more genuine gap), zero new findings introduced sitewide.
+- **Site-wide nav/footer chrome duplicated as a "finding" on every page carrying it** — ✅
+  **FIXED** (match-time). Sidebar mega-menu items, the browser-support notice, "Website last
+  updated date:", and the accessibility footer are extracted as their own prod blocks on every
+  page and diffed like content. Confirmed live: with headings excluded, the exact-text-by-page-
+  count histogram has a clean gap on this corpus — nothing legitimate repeats past 4 pages, then
+  116 distinct chrome strings all repeat on 13-15 pages, every single one of them chrome (verified
+  by inspecting the full list). Fixed with a `crossPageChromeIds` noise set in `reconcile()`
+  (`src/match/pipeline.ts`), unconditional like `deadPageIds` above: a prod block's text appearing
+  on ≥8 distinct pages (paragraph/listitem/etc., **not** table/table-row — already covered by the
+  row-fingerprint machinery above) is chrome, never content. The threshold sits with margin on
+  both sides of the observed gap (max legitimate repeat 4, min chrome repeat 13). Measured: 261
+  findings removed, zero new ones, and confirmed the excluded `table-row` case ("Departments",
+  "Reports", etc.) was already fully handled by the existing table-noise logic — no gap left.
+- Also confirmed still open, not fixed this round: staging pagination on `/legal-framework/rules`
+  and `/legal-framework/regulations` — only page 1 of a "1 2 Next" listing was crawled, so some
+  `rules.aspx`/`regulations.aspx` TRUE_MISSING verdicts may be uncrawled page 2, not real gaps.
+  And a trailing `| NNN kb` file-size suffix baked into notification/circular titles defeats exact
+  matching for items that do exist elsewhere (staging's homepage "What's New" feed) — worth
+  stripping such annotations before scoring, not just at display time.
 
 ## Full-site validation pass (1566 → findings, every page checked, not sampled)
 

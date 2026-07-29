@@ -307,6 +307,68 @@ test('rows with different column keys/order and an extra serial number are `same
   assert.equal(f.note.includes('row values match'), true);
 });
 
+test("a lone one-row sub-table's un-provable serial number is tolerated as a stray digit, not a real value mismatch", async () => {
+  const page = 'citichart-like';
+  // prod: this department's whole section is ONE row, so ordinalKeysOf's single-row guard
+  // (a lone row can't prove "this is a consecutive run") correctly refuses to call "146"
+  // ordinal on its own — it survives into the row's fingerprint as a real value. Confirmed
+  // live on citichart.aspx, where several department sections render as exactly this.
+  const ptable = tblk('prod', 'Enforcement Department table', 'table', page);
+  const prow = rowBlk('prod', { col1: '146', col2: 'Compounding of Contravention under the Act', col3: '180', col4: 'PRAVAAH' }, page);
+  // staging: the SAME row sits inside one long, continuously-numbered table (2+ rows proves
+  // the run), so its own "Sl.No" IS correctly excluded as ordinal.
+  const stable = tblk('staging', 'Citizens Charter table', 'table', page);
+  const srowPrev = rowBlk('staging', { 'Sl.No': '145.', Service: 'Some earlier service', Timeline: '10', Mode: 'PRAVAAH' }, page);
+  const srowTarget = rowBlk('staging', { 'Sl.No': '146.', Service: 'Compounding of Contravention under the Act', Timeline: '180', Mode: 'PRAVAAH' }, page);
+
+  const embed = embedderWith({
+    // close enough to be proposed as prow's candidate pair, not so close the score alone
+    // would already call it `same` — the fingerprint tolerance has to do the work.
+    [srowTarget.text]: NEAR_MISS,
+    [ptable.text]: Math.PI / 2,
+    [stable.text]: -Math.PI / 2,
+    [srowPrev.text]: Math.PI / 2,
+  });
+
+  const res = await reconcile([ptable, prow], [stable, srowPrev, srowTarget], embed);
+
+  const f = res.findings.find((x) => x.prod?.id === prow.id)!;
+  assert.equal(f.relation, 'same', `expected same, got ${f.relation} (${f.note})`);
+  assert.equal(f.staging?.id, srowTarget.id);
+});
+
+test('an unassigned table-row is still found via a full-corpus row-fingerprint sweep, not just the embedding-proposed candidate', async () => {
+  const page = 'listing-page';
+  // Distinct captions on purpose: the mock embedder keys vectors by exact TEXT, so an
+  // identical caption on both sides would coincidentally give the prod table and staging
+  // table the same vector — which then wrongly becomes a top-K candidate for the ROWS too
+  // (matching is global across the whole corpus, not scoped to a page).
+  const ptable = tblk('prod', 'Some listing table PROD', 'table', page);
+  const prow1 = rowBlk('prod', { col1: '1', Service: 'Alpha service', Timeframe: '5' }, page);
+  const prow2 = rowBlk('prod', { col1: '2', Service: 'Refund of advance', Timeframe: '10' }, page);
+  const stable = tblk('staging', 'Some listing table STAGING', 'table', page);
+  const srow1 = rowBlk('staging', { 'Sl.No': '1', Service: 'Alpha service', Timeframe: '5' }, page);
+  const srow2 = rowBlk('staging', { 'Sl.No': '2', Service: 'Refund of advance', Timeframe: '10' }, page);
+
+  // Every prod block is orthogonal to every staging block: no pair ever reaches tauLow, so
+  // nothing gets embedding-assigned — this isolates the full-corpus fingerprint sweep as the
+  // only mechanism that could possibly resolve prow2, mirroring citichart.aspx's rows whose
+  // true staging match scored too low to be proposed as a candidate at all (labels interleaved
+  // into staging's text dilute the embedding).
+  const embed = embedderWith({
+    [ptable.text]: Math.PI / 2,
+    [prow1.text]: Math.PI / 2,
+    [prow2.text]: Math.PI / 2,
+  });
+
+  const res = await reconcile([ptable, prow1, prow2], [stable, srow1, srow2], embed);
+
+  const f = res.findings.find((x) => x.prod?.id === prow2.id)!;
+  assert.equal(f.relation, 'moved', `expected moved (found via full-corpus row sweep), got ${f.relation} (${f.note})`);
+  assert.equal(f.staging?.id, srow2.id);
+  assert.equal(f.note.includes('row values match a staging table row elsewhere'), true);
+});
+
 test('a serial column is detected by its VALUE PATTERN (bare "1","2",...), not by name', async () => {
   const page = 'sl-no-values';
   const ptable = tblk('prod', 'Institutes table', 'table', page);
@@ -319,6 +381,47 @@ test('a serial column is detected by its VALUE PATTERN (bare "1","2",...), not b
 
   const f = res.findings.find((x) => x.prod?.id === prow.id)!;
   assert.equal(f.relation, 'same', `expected same, got ${f.relation} (${f.note})`);
+});
+
+test('a serial column that CONTINUES from a previous table (10, 11, 12, ...) is still detected as ordinal', async () => {
+  // mirrors the live corpus exactly: prod renders one Citizen's Charter as 11 separate
+  // per-department <table>s, each its own sibling-row group here, but the serial column
+  // keeps counting from the previous table (table 0: 1-9, table 1: 10-20, ...) — while
+  // staging renders the identical data as ONE combined table numbered straight through.
+  // Requiring row i's value to equal i+1 only catches table 0's serial column; every later
+  // table's serial column would stay in the fingerprint and could never equal staging's
+  // (correctly ordinal-excluded) one.
+  const page = 'citichart-like';
+  const ptable0 = tblk('prod', 'DCM table', 'table', page);
+  const prow0 = rowBlk('prod', { 'Sl. No.': '1', Service: 'Opening of Currency Chests', 'Submission Mode': 'PRAVAAH' }, page);
+  // table 1 needs >=2 rows — a single row can't PROVE a sequence, so the ordinal check falls
+  // back to requiring it start at 1, which a lone continuing row (e.g. just "10") would fail
+  // for reasons unrelated to what this test targets. Real sub-tables on citichart.aspx always
+  // have multiple rows; this mirrors that.
+  const ptable1 = tblk('prod', 'DGBA table', 'table', page);
+  const prow1 = rowBlk('prod', { col1: '10', col2: 'Delivery of receipted challans', col3: 'PRAVAAH' }, page);
+  const prow2 = rowBlk('prod', { col1: '11', col2: 'Second DGBA service', col3: 'PRAVAAH' }, page);
+
+  const stable = tblk('staging', 'Citizens charter table', 'table', page);
+  const srow0 = rowBlk('staging', { Service: 'Opening of Currency Chests', 'Submission Mode': 'PRAVAAH' }, page);
+  const srow1 = rowBlk('staging', { Service: 'Delivery of receipted challans', 'Submission Mode': 'PRAVAAH' }, page);
+  const srow2 = rowBlk('staging', { Service: 'Second DGBA service', 'Submission Mode': 'PRAVAAH' }, page);
+
+  const embed = embedderWith({
+    [srow0.text]: Math.acos(0.85),
+    [srow1.text]: Math.acos(0.85),
+    [srow2.text]: Math.acos(0.85),
+    [ptable0.text]: Math.PI / 2,
+    [ptable1.text]: Math.PI / 2,
+    [stable.text]: -Math.PI / 2,
+  });
+
+  const res = await reconcile([ptable0, prow0, ptable1, prow1, prow2], [stable, srow0, srow1, srow2], embed);
+
+  const f0 = res.findings.find((x) => x.prod?.id === prow0.id)!;
+  const f1 = res.findings.find((x) => x.prod?.id === prow1.id)!;
+  assert.equal(f0.relation, 'same', `table 0 (starts at 1): expected same, got ${f0.relation} (${f0.note})`);
+  assert.equal(f1.relation, 'same', `table 1 (continues at 10): expected same, got ${f1.relation} (${f1.note})`);
 });
 
 test('rows with genuinely different values are NOT equalized', async () => {
@@ -863,6 +966,26 @@ test('every block on a dead/soft-404 page is suppressed, even nav chrome that lo
   for (const b of [nav1, nav2, errorMsg]) {
     assert.equal(res.findings.some((f) => f.prod?.id === b.id), false, `${b.text} must be suppressed as dead-page chrome`);
   }
+});
+
+// ------------------------------------------------------------------------- cross-page chrome
+
+test('the same prod text repeated across many pages is suppressed as site chrome', async () => {
+  // mirrors the live corpus: sidebar nav/footer chrome is extracted as its own block on every
+  // page, identical text each time — genuinely absent from staging's differently-worded nav,
+  // but that's presentation, not a content loss, on any ONE of those pages.
+  const CHROME_TEXT = 'Skip to main content';
+  const chromeBlocks = Array.from({ length: 9 }, (_, i) => tblk('prod', CHROME_TEXT, 'paragraph', `chrome-page-${i}`));
+  // a real fact that happens to repeat on a couple of related pages must NOT be swept up —
+  // well under the threshold.
+  const realFact = [tblk('prod', 'Established in 1935 under the RBI Act.', 'paragraph', 'real-a'), tblk('prod', 'Established in 1935 under the RBI Act.', 'paragraph', 'real-b')];
+  const staging = [tblk('staging', 'Entirely unrelated staging content.', 'paragraph', 'staging-page')];
+  const embed = embedderWith({ [staging[0]!.text]: Math.PI / 2 });
+
+  const res = await reconcile([...chromeBlocks, ...realFact], staging, embed);
+
+  for (const b of chromeBlocks) assert.equal(res.findings.some((f) => f.prod?.id === b.id), false, 'chrome repeated on 9 pages must be suppressed');
+  for (const b of realFact) assert.equal(res.findings.some((f) => f.prod?.id === b.id), true, 'a fact repeated on only 2 pages must still be reported');
 });
 
 // ------------------------------------------------------------------------- Rs./Re. abbreviation

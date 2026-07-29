@@ -35,6 +35,15 @@ async function get(url: string, timeoutMs = 25000): Promise<{ status: number; fi
 
 const INCLUDE_RE = /\$\(\s*['"]#([\w-]+)['"]\s*\)\s*\.load\(\s*['"]([^'"?]+)(?:\?[^'"]*)?['"]/g;
 
+/**
+ * Prod serves its ASP.NET error page with HTTP **200** after a redirect, so status alone can't
+ * detect a dead URL — 13 of 102 sitemap content URLs land here (the `ic_banknotes_*`/`ic_coins*`
+ * family, `bs_rbiscorepurpose`, `timlines`, `draftnotificationsguildelines20`). Left undetected the
+ * crawler stores the error page's nav/footer chrome as if it were that URL's content, which then
+ * diffs against staging as ~20 phantom "missing" findings per dead page.
+ */
+const isSoft404 = (finalUrl: string): boolean => /error\.aspx|aspxerrorpath/i.test(finalUrl);
+
 export async function fetchProdPage(url: string): Promise<FetchResult> {
   const warnings: string[] = [];
   let status = 0;
@@ -46,6 +55,10 @@ export async function fetchProdPage(url: string): Promise<FetchResult> {
     let html = r.text;
 
     if (status >= 400) return { url, finalUrl, status, html, warnings, ok: false };
+    if (isSoft404(finalUrl)) {
+      warnings.push(`soft-404:${finalUrl}`);
+      return { url, finalUrl, status, html: '', warnings, ok: false };
+    }
     if (new URL(finalUrl).pathname.toLowerCase().includes('/mobile')) warnings.push('redirected-to-mobile');
 
     // resolve jQuery `.load()` client-side includes

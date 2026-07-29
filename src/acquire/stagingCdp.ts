@@ -43,8 +43,9 @@ async function autoScroll(page: Page): Promise<void> {
   });
 }
 
-/** Poll until the (normalized) main text stops changing — SPA "settled", network-independent. */
-async function waitStable(page: Page, quietMs = 600, timeout = 15000): Promise<void> {
+/** Poll until the (normalized) main text stops changing — SPA "settled", network-independent.
+ *  Exported so discovery reuses the same settle logic as capture instead of a fixed sleep. */
+export async function waitStable(page: Page, quietMs = 600, timeout = 15000): Promise<void> {
   const start = Date.now();
   let prev = '';
   let stableSince = Date.now();
